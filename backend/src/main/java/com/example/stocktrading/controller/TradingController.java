@@ -1,6 +1,5 @@
 package com.example.stocktrading.controller;
 
-import com.example.stocktrading.messaging.OrderProducer;
 import com.example.stocktrading.model.Order;
 import com.example.stocktrading.model.OrderRequest;
 import com.example.stocktrading.model.Portfolio;
@@ -23,11 +22,9 @@ import java.util.List;
 public class TradingController {
 
     private final TradingService trading;
-    private final OrderProducer producer;
 
-    public TradingController(TradingService trading, OrderProducer producer) {
+    public TradingController(TradingService trading) {
         this.trading = trading;
-        this.producer = producer;
     }
 
     @GetMapping("/portfolio")
@@ -47,15 +44,14 @@ public class TradingController {
     }
 
     /**
-     * Queues the order on Kafka and returns immediately with status PENDING.
-     * Poll GET /api/orders/{id} to see whether it was FILLED or REJECTED.
+     * Saves the order (status PENDING) together with an outbox message and returns immediately.
+     * The outbox relay publishes it to Kafka; poll GET /api/orders/{id} for FILLED or REJECTED.
+     * This never calls Kafka, so it keeps working while the broker is down.
      */
     @PostMapping("/orders")
     @ResponseStatus(HttpStatus.ACCEPTED)
     public Order placeOrder(@Valid @RequestBody OrderRequest request) {
-        Order order = trading.submit(request);
-        producer.publish(order);
-        return order;
+        return trading.submit(request);
     }
 
     @PostMapping("/reset")
