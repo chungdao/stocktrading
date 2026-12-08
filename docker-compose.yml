@@ -1,4 +1,4 @@
-# Local Apache Kafka (single broker, KRaft mode - no ZooKeeper).
+# Local infrastructure: Apache Kafka (single broker, KRaft mode) + PostgreSQL.
 #   docker compose up -d
 services:
   kafka:
@@ -18,3 +18,23 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: stocktrading-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: stocktrading
+      POSTGRES_USER: stocktrading
+      POSTGRES_PASSWORD: stocktrading
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U stocktrading -d stocktrading"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:

@@ -1,55 +1,85 @@
 # Stock Trading: Event-Driven Order Processing with Apache Kafka
 
-A paper-trading app: React frontend, Spring Boot backend, and **Apache Kafka** for order processing.
+A paper-trading app: React frontend, Spring Boot backend, **PostgreSQL**, and **Apache Kafka** for order processing.
 Users buy and sell stocks at simulated prices with a $100,000 practice account.
 
-The project shows how to put an event-driven, asynchronous order pipeline behind a REST API, along with the trade-offs that design brings.
+The project shows how to build a reliable, event-driven order pipeline behind a REST API using the **transactional outbox pattern**, along with the trade-offs that design brings.
 
 ```
 stocktrading/
-├── backend/             Spring Boot 3 (Java 17, Maven): REST API on :8080, Kafka producer + consumer
+├── backend/             Spring Boot 3 (Java 17, Maven): REST API on :8080, outbox relay, Kafka consumer
 ├── frontend/            React 18 + Vite: UI on :5173
 ├── docs/architecture.md System design diagrams (Mermaid)
-└── docker-compose.yml   Single-node Apache Kafka (KRaft mode, no ZooKeeper)
+└── docker-compose.yml   Apache Kafka (KRaft mode, no ZooKeeper) + PostgreSQL 16
 ```
 
 ## Highlights
 
-- **Asynchronous order pipeline:** `POST /api/orders` validates the order, publishes it to Kafka and returns `202 Accepted` right away. A consumer executes it later.
-- **Ordering guarantee:** messages are keyed by account, so all orders of an account go to the same partition and run in the order they were placed.
-- **Idempotent consumer:** redelivered messages are detected and skipped, so an order never executes twice (Kafka delivers *at least once*).
+- **Transactional outbox:** an order and its Kafka message are saved in **one PostgreSQL transaction**. No order without a message, no message without an order. The HTTP request never calls Kafka.
+- **Stays up while Kafka is down:** orders are still accepted (`202` in milliseconds). They wait in the outbox and are published once the broker is back. Nothing is lost.
+- **Ordering guarantee:** messages are keyed by account, so all orders of an account go to the same partition and run in the order they were placed. A single active relay (PostgreSQL advisory lock) keeps outbox order across backend instances.
+- **Idempotent consumer:** at-least-once delivery means duplicates can happen. The consumer locks the account row and skips any order that is no longer `PENDING`, so an order never executes twice.
 - **Reliable producer:** `acks=all` and `enable.idempotence=true` stop the broker from losing or duplicating messages when the producer retries.
 - **Poison-message safety:** `ErrorHandlingDeserializer` logs and skips a malformed message instead of blocking its partition.
-- **Fails fast:** if the broker is down, the API returns `503` within about 5 seconds (`max.block.ms`) and the order is marked `REJECTED`. It doesn't hang.
-- **Integration tests on a real broker:** `@EmbeddedKafka` tests cover fills, rejections and ordering.
+- **Correct money handling:** `NUMERIC(15,2)` columns and `BigDecimal`, never floating point. The schema is versioned with **Flyway**.
+- **Integration tests on real infrastructure:** PostgreSQL via **Testcontainers** plus `@EmbeddedKafka`. They cover fills, rejections, ordering, the outbox, and duplicate delivery.
 
 ## Architecture
 
 ```
-Browser --POST /api/orders--> TradingController --publish--> Kafka topic "orders"
-        <--202 {id, PENDING}--                                      |
-                                                                    v
-Browser --GET /api/orders/{id}--> FILLED / REJECTED  <-- OrderConsumer -> TradingService.execute
+                          ┌─────────────── one DB transaction ───────────────┐
+Browser --POST /api/orders--> TradingController -> INSERT orders (PENDING)    │
+        <--202 {id, PENDING}--                     INSERT outbox  (OrderEvent)│
+                          └───────────────────────────────────────────────────┘
+                                                        |
+                              OutboxRelay (every 200 ms) | SELECT unpublished -> send -> mark published
+                                                        v
+                                              Kafka topic "orders"
+                                                        |
+                                                        v
+Browser --GET /api/orders/{id}--> FILLED / REJECTED <-- OrderConsumer -> TradingService.execute
+                                                        (lock account row, update cash/holdings/order)
 ```
 
 Full diagrams (component view, sequence diagram, order state machine) are in **[docs/architecture.md](docs/architecture.md)**.
 
-Browsers can't talk to Kafka directly, so the frontend still uses HTTP. Kafka sits between the API layer and the trading engine.
-
-1. The HTTP request only checks the input, records the order as `PENDING` and publishes an `OrderEvent`.
-2. `OrderConsumer` (`@KafkaListener`) reads events in partition order and calls `TradingService.execute`.
-3. The engine checks cash or shares at the *current* market price and marks the order `FILLED` or `REJECTED`.
+1. The HTTP request checks the input and, in **one transaction**, saves the order as `PENDING` plus an `outbox` row containing the `OrderEvent` JSON.
+2. `OutboxRelay` regularly reads unpublished outbox rows in id order, sends them to Kafka, and marks them published.
+3. `OrderConsumer` (`@KafkaListener`) reads events in partition order and calls `TradingService.execute`, which locks the account row (`SELECT … FOR UPDATE`), checks cash or shares at the *current* market price, and marks the order `FILLED` or `REJECTED`.
 4. The frontend polls `GET /api/orders/{id}` until the order is no longer `PENDING`.
+
+## The transactional outbox pattern
+
+**The problem it solves (the dual-write problem):** saving to the database and publishing to Kafka are two separate systems. Doing both from one request can't be made atomic:
+
+| Order of operations | If the app crashes in between |
+|---|---|
+| Save order, then publish | The order is saved but never executed (stuck `PENDING` forever). |
+| Publish, then save order | The message exists for an order that was never saved. |
+
+**The fix:** write the message into an `outbox` table **in the same database transaction** as the order. The database guarantees both rows are committed or neither is. A separate relay then moves outbox rows to Kafka.
+
+**Guarantees and how they're met:**
+
+| Concern | How it's handled |
+|---|---|
+| Atomicity | Order + outbox row in one `@Transactional` method (`TradingService.submit`). |
+| Delivery | The relay retries until Kafka confirms (`acks=all`). Failures are recorded in `attempts` and `last_error`. |
+| Duplicates | Delivery is at-least-once (a crash after sending but before marking `published_at` re-sends). The consumer is idempotent. |
+| Ordering | The relay reads in `id` order, stops at the first failed row, and only one relay runs at a time (`pg_try_advisory_xact_lock`), even with several backend instances. |
+| Table growth | Published rows are deleted after 24 hours (`app.outbox.retention`). A partial index covers only unpublished rows. |
+
+**Polling relay vs. CDC:** this project uses a polling relay, which is simple and needs no extra service. At larger scale, **Debezium** (Kafka Connect) can stream outbox rows from the PostgreSQL write-ahead log instead, with lower latency and no polling queries.
 
 ## Run it
 
 You need Java 17+, Maven, Node 18+, and Docker.
 
-**1. Kafka**
+**1. Kafka + PostgreSQL**
 ```bash
 docker compose up -d
 ```
-This starts a single Apache Kafka broker on `localhost:9092`. To use another broker, set `KAFKA_BOOTSTRAP_SERVERS`.
+This starts Apache Kafka on `localhost:9092` and PostgreSQL on `localhost:5432` (database, user and password are all `stocktrading`). Flyway creates the tables when the backend starts. To use other servers, set `KAFKA_BOOTSTRAP_SERVERS`, `DB_URL`, `DB_USER` and `DB_PASSWORD`.
 
 **2. Backend**
 ```bash
@@ -66,7 +96,12 @@ npm run dev
 
 Open http://localhost:5173. Vite forwards `/api` calls to the backend on port 8080.
 
-**Tests** (they start an embedded Kafka broker, so Docker isn't needed):
+**Try the outbox:** run `docker stop stocktrading-kafka` and place an order. It is accepted and stays *Queued*. Run `docker start stocktrading-kafka` and it fills within seconds. To look at the outbox:
+```bash
+docker exec stocktrading-postgres psql -U stocktrading -c "select id, aggregate_id, published_at, attempts, last_error from outbox order by id desc limit 5;"
+```
+
+**Tests** (Docker must be running. Testcontainers starts PostgreSQL, and Kafka is embedded):
 ```bash
 cd backend
 mvn test
@@ -82,7 +117,8 @@ From `backend/src/main/resources/application.properties` and `KafkaConfig`:
 | Message key | account id (`default-account` for now) | Same key, same partition, same order. A SELL can't overtake the BUY it depends on. |
 | `acks` | `all` | The broker confirms only after every in-sync replica has the message. |
 | `enable.idempotence` | `true` | Producer retries can't create duplicate messages. |
-| `max.block.ms` | `5000` | Fail fast with a `503` instead of blocking a web thread for the default 60s. |
+| Value serializer | `StringSerializer` | The outbox already stores the event as JSON, so the relay sends it unchanged. |
+| `max.block.ms` | `5000` | The relay gives up quickly when the broker is down and retries on its next run, instead of blocking for the default 60s. |
 | `group-id` | `trading-engine` | Consumers in one group share partitions. Other systems (notifications, audit) would use their own groups and each get every message. |
 | `auto-offset-reset` | `earliest` | A new consumer group starts from the beginning of the topic, so no order is skipped. |
 | Value deserializer | `ErrorHandlingDeserializer` → `JsonDeserializer` | A malformed message is logged and skipped instead of blocking the partition. |
@@ -91,7 +127,7 @@ From `backend/src/main/resources/application.properties` and `KafkaConfig`:
 
 ### The problem
 
-In the first version, `POST /api/orders` executed the trade inside the HTTP request, behind a `synchronized` lock. Under a burst of clicks every request waited for that lock, and the web layer and the trading engine could only scale together.
+In the first version, `POST /api/orders` executed the trade inside the HTTP request, on in-memory state, behind a `synchronized` lock. Under a burst of clicks every request waited for that lock, and the web layer and the trading engine could only scale together.
 
 ### What Kafka brings
 
@@ -112,7 +148,7 @@ In the first version, `POST /api/orders` executed the trade inside the HTTP requ
 
 ### Being honest about scale
 
-An in-memory trade takes microseconds, and Tomcat handles 200 requests at once by default. At small scale, raw click volume isn't the real bottleneck. The limits of this version are its **in-memory state** and **single instance** (see below). Kafka was chosen because it fits an **enterprise ecosystem**: many teams and services reacting to the same order events, replay and audit, and scaling intake and execution separately.
+A trade is a few small database writes, and Tomcat handles 200 requests at once by default. At small scale, raw click volume isn't the real bottleneck, and a well-indexed PostgreSQL database alone would handle a lot of it. Kafka was chosen because it fits an **enterprise ecosystem**: many teams and services reacting to the same order events, replay and audit, and scaling intake and execution separately.
 
 ### Alternatives considered
 
@@ -132,20 +168,21 @@ An in-memory trade takes microseconds, and Tomcat handles 200 requests at once b
 
 This is a demo, and these are known, deliberate simplifications:
 
-- The account and orders live **in memory**. They reset on restart and limit the app to one backend instance.
 - There is **one shared account** (no login), so every message uses the same key and only one partition is busy.
-- Saving an order and publishing it are **not atomic**. A crash between the two could leave an order `PENDING`.
-- Single broker, replication factor 1, no security. Fine locally, not for production.
+- Market prices are simulated in memory by each backend instance. With several instances, each would have its own prices.
+- If the consumer keeps failing on a message (for example, the database is down), Spring Kafka's default error handler retries a few times and then skips it, leaving the order `PENDING`. A dead-letter topic would fix this (see roadmap).
+- Single Kafka broker and single PostgreSQL, replication factor 1, no security. Fine locally, not for production.
 
 ## Roadmap: towards production
 
-- [ ] **PostgreSQL + transactional outbox:** save the order and an outbox row in one DB transaction. A relay (or Debezium CDC) publishes it to Kafka. This makes saving and publishing atomic.
+- [x] **PostgreSQL + transactional outbox:** the order and its outbox row are saved in one DB transaction, and a polling relay publishes to Kafka.
+- [ ] **Debezium CDC:** replace the polling relay with Debezium's outbox event router (reads the PostgreSQL WAL).
 - [ ] **User accounts:** key messages by account id so the 3 partitions (and up to 3 consumer instances) process accounts in parallel.
 - [ ] **Dead-letter topic:** `DefaultErrorHandler` + `DeadLetterPublishingRecoverer` with retry and backoff for messages that keep failing.
 - [ ] **Schema Registry + Avro/Protobuf:** schemas with checked compatibility, so producers and consumers can evolve separately.
 - [ ] **Push results:** an `order-results` topic forwarded to the browser over WebSocket/SSE instead of polling.
 - [ ] **More consumers:** notification and audit services in their own consumer groups, and Kafka Streams for live P&L and volume stats.
-- [ ] **Observability:** consumer lag, throughput and error metrics (Micrometer + Prometheus/Grafana), and tracing headers across HTTP and Kafka.
+- [ ] **Observability:** consumer lag, outbox backlog, throughput and error metrics (Micrometer + Prometheus/Grafana), and tracing headers across HTTP and Kafka.
 - [ ] **Production cluster:** 3+ brokers, `replication.factor=3`, `min.insync.replicas=2`, TLS/SASL and ACLs.
 
 ## API
@@ -161,4 +198,4 @@ This is a demo, and these are known, deliberate simplifications:
 
 ## Tech stack
 
-Java 17 · Spring Boot 3.3 · Spring for Apache Kafka · Apache Kafka 3.8 (KRaft) · React 18 · Vite 5 · Docker Compose · JUnit 5 + Embedded Kafka
+Java 17 · Spring Boot 3.3 · Spring for Apache Kafka · Apache Kafka 3.8 (KRaft) · PostgreSQL 16 · Spring Data JPA · Flyway · React 18 · Vite 5 · Docker Compose · JUnit 5 · Testcontainers · Embedded Kafka
