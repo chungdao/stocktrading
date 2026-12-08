@@ -139,6 +139,13 @@ button { font: inherit; }
 .notice { margin: 14px 0 0; padding: 10px 12px; border-radius: 4px; border-left: 4px solid; background: var(--mist); }
 .notice.ok { border-color: var(--gain); }
 .notice.error { border-color: var(--loss); }
+.notice.pending { border-color: var(--harbor); }
+
+.status {
+  margin-left: 8px; padding: 1px 6px; border-radius: 3px; font-size: 12px;
+  border: 1px solid var(--rule); color: var(--slate);
+}
+.status.rejected { border-color: var(--loss); color: var(--loss); }
 
 .link {
   background: none; border: 0; padding: 0; color: var(--slate);

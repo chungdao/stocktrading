@@ -3,6 +3,19 @@ import { api } from "./api";
 import { money, signedMoney, signedPercent, tone, time } from "./format";
 
 const POLL_MS = 3000;
+const RESULT_POLL_MS = 300;
+const RESULT_TIMEOUT_MS = 15000;
+
+// Polls one order until the Kafka consumer has filled or rejected it (or we give up waiting).
+async function waitForResult(id) {
+  const deadline = Date.now() + RESULT_TIMEOUT_MS;
+  let order;
+  do {
+    await new Promise((r) => setTimeout(r, RESULT_POLL_MS));
+    order = await api.order(id);
+  } while (order.status === "PENDING" && Date.now() < deadline);
+  return order;
+}
 
 export default function App() {
   const [stocks, setStocks] = useState([]);
@@ -164,9 +177,20 @@ function Ticket({ stock, portfolio, onTraded }) {
   async function submit(side) {
     setBusy(true);
     try {
-      const order = await api.placeOrder({ symbol: stock.symbol, side, quantity: qty });
-      const verb = side === "BUY" ? "Bought" : "Sold";
-      setNotice({ kind: "ok", text: `${verb} ${order.quantity} ${order.symbol} at ${money(order.price)}.` });
+      // The backend queues the order on Kafka and answers right away with status PENDING.
+      const queued = await api.placeOrder({ symbol: stock.symbol, side, quantity: qty });
+      setNotice({ kind: "pending", text: `Order sent: ${side === "BUY" ? "buy" : "sell"} ${queued.quantity} ${queued.symbol}…` });
+      await onTraded();
+
+      const order = await waitForResult(queued.id);
+      if (order.status === "FILLED") {
+        const verb = side === "BUY" ? "Bought" : "Sold";
+        setNotice({ kind: "ok", text: `${verb} ${order.quantity} ${order.symbol} at ${money(order.price)}.` });
+      } else if (order.status === "REJECTED") {
+        setNotice({ kind: "error", text: order.message ?? "The order was rejected." });
+      } else {
+        setNotice({ kind: "pending", text: "Your order is still in the queue. Check the order history for the result." });
+      }
       await onTraded();
     } catch (e) {
       setNotice({ kind: "error", text: e.message });
@@ -291,16 +315,25 @@ function Orders({ orders }) {
             </thead>
             <tbody>
               {orders.map((o) => (
-                <tr key={o.id}>
+                <tr key={o.id} className={o.status === "FILLED" ? "" : "muted"} title={o.message ?? ""}>
                   <td className="muted">{time(o.timestamp)}</td>
                   <td>
-                    <span className={o.side === "BUY" ? "gain" : "loss"}>
-                      {o.side === "BUY" ? "Bought" : "Sold"}
-                    </span>{" "}
+                    {o.status === "FILLED" ? (
+                      <span className={o.side === "BUY" ? "gain" : "loss"}>
+                        {o.side === "BUY" ? "Bought" : "Sold"}
+                      </span>
+                    ) : (
+                      <span>{o.side === "BUY" ? "Buy" : "Sell"}</span>
+                    )}{" "}
                     {o.quantity} {o.symbol}
+                    {o.status !== "FILLED" && (
+                      <span className={`status ${o.status.toLowerCase()}`}>
+                        {o.status === "PENDING" ? "Queued" : "Rejected"}
+                      </span>
+                    )}
                   </td>
-                  <td className="num">{money(o.price)}</td>
-                  <td className="num">{money(o.total)}</td>
+                  <td className="num">{o.price == null ? "—" : money(o.price)}</td>
+                  <td className="num">{o.total == null ? "—" : money(o.total)}</td>
                 </tr>
               ))}
             </tbody>

@@ -25,6 +25,7 @@ export const api = {
   stocks: () => request("/stocks"),
   portfolio: () => request("/portfolio"),
   orders: () => request("/orders"),
+  order: (id) => request(`/orders/${id}`),
   placeOrder: (order) =>
     request("/orders", { method: "POST", body: JSON.stringify(order) }),
   reset: () => request("/reset", { method: "POST" }),

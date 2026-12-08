@@ -1,0 +1,16 @@
+# Build output
+backend/target/
+frontend/dist/
+
+# Dependencies
+node_modules/
+
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+
+# Local env files
+.env
+.env.*
